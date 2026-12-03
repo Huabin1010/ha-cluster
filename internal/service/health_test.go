@@ -2,6 +2,11 @@ package service
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"testing"
 	"time"
 
@@ -10,6 +15,72 @@ import (
 	"ha-cluster/internal/models"
 	"ha-cluster/internal/workspace"
 )
+
+func fakeAgentForReconcile(t *testing.T, wsID uuid.UUID, running bool) (string, int, *int) {
+	t.Helper()
+	started := new(int)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/workspaces/get":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(workspace.Instance{ID: wsID, Running: running})
+		case "/v1/workspaces/start":
+			(*started)++
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "started"})
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+	ts := httptest.NewServer(handler)
+	t.Cleanup(ts.Close)
+	u, err := url.Parse(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, _ := strconv.Atoi(u.Port())
+	return u.Hostname(), port, started
+}
+
+func nodeLostWorkspace(t *testing.T, app *App, u *models.User, desired, agentHost string, agentPort int) *models.Workspace {
+	t.Helper()
+	ctx := context.Background()
+	const Gi = 1024 * 1024 * 1024
+	p, err := app.CreateProject(ctx, u.ID, "recover", "recover", "test purpose")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := app.CreateWorkspace(ctx, CreateWorkspaceInput{
+		ProjectID: p.ID, Name: "dev", Plan: "nano", Arch: models.ArchAMD64, Actor: *u,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := app.Store.GetNode(ctx, ws.NodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.HealthStatus = models.NodeHealthy
+	n.Ready = true
+	n.FabricIP = agentHost
+	n.AllocatableCPU = 8000
+	n.AllocatableMem = 2 * Gi
+	n.AllocatableDisk = 100 * Gi
+	if err := app.Store.UpsertNode(ctx, n); err != nil {
+		t.Fatal(err)
+	}
+
+	ws.Status = models.WSNodeLost
+	ws.DesiredStatus = desired
+	if err := app.Store.UpdateWorkspace(ctx, ws); err != nil {
+		t.Fatal(err)
+	}
+
+	rem := workspace.NewRemoteAgentRuntime(app.Store, "token", workspace.NewMemoryRuntime())
+	rem.Port = agentPort
+	app.Runtime = rem
+	return ws
+}
 
 func TestReconcileWorkspaceHealthNodeOffline(t *testing.T) {
 	app, u := setupApp(t)
@@ -190,5 +261,60 @@ func TestReconcileDoesNotDegradeK8sWithoutIncus(t *testing.T) {
 	}
 	if got.Status != models.WSRunning {
 		t.Fatalf("expected running, got %s", got.Status)
+	}
+}
+
+func TestReconcileAutostartsWorkspaceThatWasRunning(t *testing.T) {
+	app, u := setupApp(t)
+	ctx := context.Background()
+
+	host, port, started := fakeAgentForReconcile(t, uuid.New(), false)
+	ws := nodeLostWorkspace(t, app, u, models.WSRunning, host, port)
+
+	updated, err := app.ReconcileWorkspaceHealth(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated != 1 {
+		t.Fatalf("expected 1 update, got %d", updated)
+	}
+	if *started != 1 {
+		t.Fatalf("expected the agent to start the container once, got %d", *started)
+	}
+	got, err := app.Store.GetWorkspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != models.WSRunning {
+		t.Fatalf("expected running after autostart, got %s", got.Status)
+	}
+	if got.DesiredStatus != models.WSRunning {
+		t.Fatalf("expected desired running, got %q", got.DesiredStatus)
+	}
+}
+
+func TestReconcileLeavesUserStoppedWorkspaceStoppedOnNodeRecovery(t *testing.T) {
+	app, u := setupApp(t)
+	ctx := context.Background()
+
+	host, port, started := fakeAgentForReconcile(t, uuid.New(), false)
+	ws := nodeLostWorkspace(t, app, u, models.WSStopped, host, port)
+
+	updated, err := app.ReconcileWorkspaceHealth(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated != 1 {
+		t.Fatalf("expected 1 update, got %d", updated)
+	}
+	if *started != 0 {
+		t.Fatalf("user-stopped workspace must not be started, got %d starts", *started)
+	}
+	got, err := app.Store.GetWorkspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != models.WSStopped {
+		t.Fatalf("expected stopped, got %s", got.Status)
 	}
 }

@@ -244,8 +244,12 @@ type Workspace struct {
 	IdleSuspendHours int       `json:"idle_suspend_hours,omitempty"`
 	Runtime          string    `json:"runtime,omitempty"`
 	RuntimeRef       string    `json:"runtime_ref,omitempty"`
-	CreatedAt        time.Time `json:"created_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	// DesiredStatus 是用户期望的运行态（running/stopped/suspended）。
+	// Status 会被节点离线改写成 node_lost，DesiredStatus 不受影响，
+	// 节点恢复后由 reconcile 依据它把机器拉回 running。
+	DesiredStatus string    `json:"desired_status,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
 	// ExecReady is nil until the control plane has tried SSH (exec or background probe).
 	// running 不等于 exec 可用：false 表示最近 handshake 失败。
 	ExecReady     *bool     `json:"exec_ready,omitempty"`

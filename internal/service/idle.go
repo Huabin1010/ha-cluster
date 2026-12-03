@@ -81,6 +81,7 @@ func (a *App) SuspendIdleWorkspaces(ctx context.Context) (suspended int, err err
 		}
 		hours := effectiveIdleSuspendHours(w)
 		w.Status = models.WSSuspended
+		w.DesiredStatus = models.WSSuspended
 		w.UpdatedAt = now
 		if err := a.Store.UpdateWorkspace(ctx, &w); err != nil {
 			continue
@@ -107,6 +108,7 @@ func (a *App) WakeWorkspaceIfSuspended(ctx context.Context, w *models.Workspace)
 	}
 	now := time.Now()
 	w.Status = models.WSRunning
+	w.DesiredStatus = models.WSRunning
 	w.LastActivityAt = now
 	w.UpdatedAt = now
 	return a.Store.UpdateWorkspace(ctx, w)

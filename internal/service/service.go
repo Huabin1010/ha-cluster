@@ -416,6 +416,7 @@ func (a *App) finishProvision(ctx context.Context, w *models.Workspace, node mod
 		return nil, err
 	}
 	latest.Status = models.WSRunning
+	latest.DesiredStatus = models.WSRunning
 	latest.SSHPort = inst.SSHPort
 	latest.HostKeyFP = inst.HostKeyFP
 	if w.RuntimeRef != "" {
@@ -914,6 +915,7 @@ func (a *App) StopWorkspace(ctx context.Context, actor models.User, id uuid.UUID
 		}
 	}
 	w.Status = models.WSStopped
+	w.DesiredStatus = models.WSStopped
 	w.UpdatedAt = time.Now()
 	if err := a.Store.UpdateWorkspace(ctx, w); err != nil {
 		return err
@@ -951,6 +953,7 @@ func (a *App) StartWorkspace(ctx context.Context, actor models.User, id uuid.UUI
 		}
 	}
 	w.Status = models.WSRunning
+	w.DesiredStatus = models.WSRunning
 	now := time.Now()
 	w.LastActivityAt = now
 	w.UpdatedAt = now

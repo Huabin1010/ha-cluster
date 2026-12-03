@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,21 +21,123 @@ import (
 	"ha-cluster/internal/models"
 )
 
-func allocateHostPort(minPort, maxPort int) (int, error) {
+func hostPortFree(port int) bool {
+	l, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", port))
+	if err != nil {
+		return false
+	}
+	_ = l.Close()
+	return true
+}
+
+// firstFreeHostPort only probes the OS listener table. It is not enough to pick
+// a workspace port: a stopped Incus instance keeps its proxy device declaration
+// without holding the socket, so its port looks free while it is still claimed.
+func firstFreeHostPort(minPort, maxPort int, skip map[int]bool) (int, error) {
 	for port := minPort; port <= maxPort; port++ {
-		l, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", port))
-		if err == nil {
-			_ = l.Close()
+		if skip[port] {
+			continue
+		}
+		if hostPortFree(port) {
 			return port, nil
 		}
 	}
 	return 0, fmt.Errorf("no free host port in range %d-%d", minPort, maxPort)
 }
 
+func portFromListen(s string) int {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0
+	}
+	if idx := strings.LastIndex(s, ":"); idx >= 0 {
+		s = s[idx+1:]
+	}
+	if p, err := strconv.Atoi(s); err == nil && p > 0 {
+		return p
+	}
+	return 0
+}
+
+type incusDeviceJSON struct {
+	Type   string `json:"type"`
+	Listen string `json:"listen"`
+}
+
+type incusInstanceJSON struct {
+	Name            string                     `json:"name"`
+	Devices         map[string]incusDeviceJSON `json:"devices"`
+	ExpandedDevices map[string]incusDeviceJSON `json:"expanded_devices"`
+}
+
 // IncusRuntime shells out to the incus CLI on this machine.
 type IncusRuntime struct {
 	Bin   string
 	Image string
+
+	portMu       sync.Mutex
+	portReserved map[int]bool
+}
+
+// incusClaimedPorts collects host ports already declared by Incus proxy devices
+// (ssh-proxy and ing-*). Declarations outlive the OS listener: after a node
+// reboot the containers are down but the devices still own the ports, so a bare
+// net.Listen probe would hand out a port that another workspace already declared.
+func (r *IncusRuntime) incusClaimedPorts(ctx context.Context) map[int]bool {
+	out, err := r.cmd(ctx, "list", "-f", "json").CombinedOutput()
+	if err != nil {
+		return nil
+	}
+	var insts []incusInstanceJSON
+	if err := json.Unmarshal(out, &insts); err != nil {
+		return nil
+	}
+	claimed := map[int]bool{}
+	addDevices := func(devs map[string]incusDeviceJSON) {
+		for _, d := range devs {
+			if d.Type != "proxy" {
+				continue
+			}
+			if p := portFromListen(d.Listen); p > 0 {
+				claimed[p] = true
+			}
+		}
+	}
+	for _, in := range insts {
+		addDevices(in.Devices)
+		addDevices(in.ExpandedDevices)
+	}
+	return claimed
+}
+
+// allocateHostPort reserves a port that is neither declared by any Incus proxy
+// device nor bound on the host. The reservation lives until releasePort so two
+// concurrent launches cannot pick the same port before the device exists.
+func (r *IncusRuntime) allocateHostPort(ctx context.Context, minPort, maxPort int) (int, error) {
+	r.portMu.Lock()
+	defer r.portMu.Unlock()
+	skip := r.incusClaimedPorts(ctx)
+	for port := range r.portReserved {
+		if skip == nil {
+			skip = map[int]bool{}
+		}
+		skip[port] = true
+	}
+	port, err := firstFreeHostPort(minPort, maxPort, skip)
+	if err != nil {
+		return 0, err
+	}
+	if r.portReserved == nil {
+		r.portReserved = map[int]bool{}
+	}
+	r.portReserved[port] = true
+	return port, nil
+}
+
+func (r *IncusRuntime) releasePort(port int) {
+	r.portMu.Lock()
+	delete(r.portReserved, port)
+	r.portMu.Unlock()
 }
 
 func NewIncusRuntime() *IncusRuntime {
@@ -106,11 +209,14 @@ func (r *IncusRuntime) Launch(ctx context.Context, w models.Workspace, node mode
 		return Instance{}, err
 	}
 
-	hostPort, err := allocateHostPort(22001, 23999)
+	hostPort, err := r.allocateHostPort(ctx, 22001, 23999)
 	if err != nil {
 		_ = r.Destroy(context.Background(), w.ID)
 		return Instance{}, fmt.Errorf("allocate ssh port: %w", err)
 	}
+	// Once the device below is added Incus owns the port; keep it reserved only
+	// until then so a failure here does not leak the reservation.
+	defer r.releasePort(hostPort)
 	proxyArgs := []string{"config", "device", "add", name, "ssh-proxy", "proxy",
 		fmt.Sprintf("listen=tcp:0.0.0.0:%d", hostPort),
 		"connect=tcp:127.0.0.1:22",
@@ -658,15 +764,10 @@ func (r *IncusRuntime) Resize(ctx context.Context, w models.Workspace) error {
 
 func (r *IncusRuntime) getProxyPort(ctx context.Context, name, deviceName string) int {
 	out, err := r.cmd(ctx, "config", "device", "get", name, deviceName, "listen").CombinedOutput()
-	if err == nil {
-		s := strings.TrimSpace(string(out))
-		if idx := strings.LastIndex(s, ":"); idx >= 0 {
-			if p, err := strconv.Atoi(s[idx+1:]); err == nil && p > 0 {
-				return p
-			}
-		}
+	if err != nil {
+		return 0
 	}
-	return 0
+	return portFromListen(string(out))
 }
 
 func (r *IncusRuntime) Get(ctx context.Context, id uuid.UUID) (Instance, bool) {
@@ -686,17 +787,15 @@ func (r *IncusRuntime) Get(ctx context.Context, id uuid.UUID) (Instance, bool) {
 func (r *IncusRuntime) ExposePort(ctx context.Context, wsID, routeID uuid.UUID, containerPort int) (int, error) {
 	name := instName(wsID)
 	deviceName := "ing-" + strings.ReplaceAll(routeID.String()[:8], "-", "")
-	// 尝试优先使用与容器相同的端口；若被占用，则动态分配 24000-29999 端口
-	hostPort := containerPort
-	l, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", hostPort))
-	if err == nil {
-		_ = l.Close()
-	} else {
-		hostPort, err = allocateHostPort(24000, 29999)
+	// 优先使用与容器相同的端口；若已被（host 监听或其他 instance 的 proxy 声明）占用，则动态分配 24000-29999
+	hostPort, err := r.allocateHostPort(ctx, containerPort, containerPort)
+	if err != nil {
+		hostPort, err = r.allocateHostPort(ctx, 24000, 29999)
 		if err != nil {
 			return 0, fmt.Errorf("allocate ingress host port: %w", err)
 		}
 	}
+	defer r.releasePort(hostPort)
 	args := []string{"config", "device", "add", name, deviceName, "proxy",
 		fmt.Sprintf("listen=tcp:0.0.0.0:%d", hostPort),
 		fmt.Sprintf("connect=tcp:127.0.0.1:%d", containerPort),

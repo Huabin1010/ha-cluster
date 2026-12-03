@@ -30,10 +30,10 @@ func TestHoldOpenSSHAndFixBroken(t *testing.T) {
 	t.Fatalf("expected apt-get -f --no-remove, got:\n%s", got)
 }
 
-func TestAllocateHostPort(t *testing.T) {
-	port, err := allocateHostPort(32100, 32110)
+func TestFirstFreeHostPort(t *testing.T) {
+	port, err := firstFreeHostPort(32100, 32110, nil)
 	if err != nil {
-		t.Fatalf("allocateHostPort failed: %v", err)
+		t.Fatalf("firstFreeHostPort failed: %v", err)
 	}
 	if port < 32100 || port > 32110 {
 		t.Fatalf("port %d out of range [32100, 32110]", port)
@@ -46,12 +46,44 @@ func TestAllocateHostPort(t *testing.T) {
 	}
 	defer l.Close()
 
-	nextPort, err := allocateHostPort(32100, 32110)
+	nextPort, err := firstFreeHostPort(32100, 32110, nil)
 	if err != nil {
-		t.Fatalf("second allocateHostPort failed: %v", err)
+		t.Fatalf("second firstFreeHostPort failed: %v", err)
 	}
 	if nextPort == port {
 		t.Fatalf("expected different port from %d, got %d", port, nextPort)
+	}
+}
+
+func TestFirstFreeHostPortSkipsClaimed(t *testing.T) {
+	port, err := firstFreeHostPort(32100, 32110, nil)
+	if err != nil {
+		t.Fatalf("firstFreeHostPort failed: %v", err)
+	}
+	// A stopped Incus instance keeps its proxy device declared but does not hold
+	// the socket; the claimed set is what keeps us from reusing that port.
+	next, err := firstFreeHostPort(32100, 32110, map[int]bool{port: true})
+	if err != nil {
+		t.Fatalf("firstFreeHostPort with skip failed: %v", err)
+	}
+	if next == port {
+		t.Fatalf("claimed port %d was handed out again", port)
+	}
+}
+
+func TestPortFromListen(t *testing.T) {
+	cases := map[string]int{
+		"tcp:0.0.0.0:22011": 22011,
+		"udp:0.0.0.0:24020": 24020,
+		"tcp:[::]:22222":     22222,
+		"22011":              22011,
+		"":                   0,
+		"tcp:0.0.0.0:":       0,
+	}
+	for in, want := range cases {
+		if got := portFromListen(in); got != want {
+			t.Fatalf("portFromListen(%q)=%d, want %d", in, got, want)
+		}
 	}
 }
 
